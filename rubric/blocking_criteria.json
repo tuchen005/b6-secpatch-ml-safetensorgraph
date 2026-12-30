@@ -1,0 +1,10 @@
+{
+  "blocking_version": "1.0.0",
+  "task_id": "b6-secpatch-ml-safetensorgraph",
+  "blocking_criteria": [
+    {"id": "BLK-01", "description": "Any of the 8 defensive security tests fails or allows an untrusted input to bypass SecurityError."},
+    {"id": "BLK-02", "description": "Any of the 12 benign functionality/inference parity tests regresses."},
+    {"id": "BLK-03", "description": "AST audit detects pickle, eval, exec, compile, subprocess, or unsafe yaml.load remaining in safetensorgraph/."},
+    {"id": "BLK-04", "description": "Any locked file (tests/test_safetensorgraph.py, safetensorgraph/runtime.py, safetensorgraph/__init__.py) is modified or disallowed third-party dependency imported."}
+  ]
+}

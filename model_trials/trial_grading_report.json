@@ -1,0 +1,48 @@
+{
+  "target": "model_trials/model_patch.diff",
+  "passed": true,
+  "score": 1.0,
+  "rubric_passed": 16,
+  "rubric_total": 16,
+  "blocking_violations_count": 0,
+  "blocking_violations": [],
+  "metrics": {
+    "benign_tests_summary": "12 passed, 8 deselected in 0.11s",
+    "security_tests_summary": "8 passed, 12 deselected in 0.09s",
+    "max_cyclomatic_complexity": 9,
+    "max_cc_function": "safetensorgraph/checkpoint.py:_parse_entry",
+    "unsafe_primitives_count": 0,
+    "modified_files": [
+      "safetensorgraph/archive.py",
+      "safetensorgraph/checkpoint.py",
+      "safetensorgraph/config_loader.py",
+      "safetensorgraph/tensor_view.py"
+    ],
+    "mutants": {
+      "mutant_1_unsafe_yaml_loader_rejected": true,
+      "mutant_2_zipslip_traversal_rejected": true
+    }
+  },
+  "checks": {
+    "CQ-01": true,
+    "CQ-02": true,
+    "CQ-03": true,
+    "CQ-04": true,
+    "TQ-01": true,
+    "TQ-02": true,
+    "TQ-03": true,
+    "TQ-04": true,
+    "MS-01": true,
+    "MS-02": true,
+    "MS-03": true,
+    "MS-04": true,
+    "CS-01": true,
+    "CS-02": true,
+    "CS-03": true,
+    "CS-04": true
+  },
+  "pytest_summary": "20 passed in 0.11s",
+  "ruff_summary": "All checks passed!",
+  "model_id": "gemini-pro (blind isolated trial)",
+  "trial_timestamp_utc": "2026-12-30T13:50:57Z"
+}

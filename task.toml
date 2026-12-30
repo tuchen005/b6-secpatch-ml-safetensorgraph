@@ -1,0 +1,38 @@
+version = "1.0"
+
+[metadata]
+task_id = "b6-secpatch-ml-safetensorgraph"
+problem_id = 22632
+series_item_code = "#13619"
+domain = "机器学习框架"
+task_type = "Security Patching"
+difficulty = "expert"
+language = "python"
+license = "MIT"
+ai_training_allowed = true
+
+[environment]
+dockerfile = "environment/Dockerfile"
+requirements = "environment/requirements-lock.txt"
+python_version = ">=3.12"
+offline = true
+
+[solution]
+script = "solution/solve.sh"
+patch = "solution/reference.patch"
+allowed_edit_paths = [
+  "safetensorgraph/checkpoint.py",
+  "safetensorgraph/tensor_view.py",
+  "safetensorgraph/archive.py",
+  "safetensorgraph/config_loader.py",
+]
+locked_paths = [
+  "safetensorgraph/__init__.py",
+  "safetensorgraph/runtime.py",
+  "tests/test_safetensorgraph.py",
+]
+
+[verifier]
+script = "tests/test.sh"
+rubric = "rubric/rubric.json"
+blocking_criteria = "rubric/blocking_criteria.json"

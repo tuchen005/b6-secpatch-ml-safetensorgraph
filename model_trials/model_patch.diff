@@ -1,0 +1,645 @@
+diff --git a/safetensorgraph/archive.py b/safetensorgraph/archive.py
+index a013721..8a32eb4 100644
+--- a/safetensorgraph/archive.py
++++ b/safetensorgraph/archive.py
+@@ -1,10 +1,128 @@
+-"""Baseline weight archive extractor (vulnerable: missing ZipSlip/symlink/bomb checks)."""
++"""Path-traversal-, symlink-, and zip-bomb-safe weight archive extraction."""
+ 
+ from __future__ import annotations
+ 
+ import os
++import stat
+ import zipfile
+-from pathlib import Path
++from pathlib import Path, PureWindowsPath
++
++from safetensorgraph.runtime import SecurityError
++
++_CHUNK_SIZE = 64 * 1024
++_ALLOWED_FILE_TYPES = frozenset({0, stat.S_IFREG, stat.S_IFDIR})
++
++
++def _validate_limit(value: object, label: str) -> int:
++    """Ensure extraction cap is a non-boolean, non-negative integer."""
++    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
++        raise SecurityError(f"{label} must be a non-negative integer")
++    return value
++
++
++def _validate_member_mode(info: zipfile.ZipInfo) -> None:
++    """Reject symlinks and non-regular archive entries."""
++    mode = info.external_attr >> 16
++    if stat.S_ISLNK(mode):
++        raise SecurityError(f"Symlink entry forbidden in archive: {info.filename!r}")
++    file_type = stat.S_IFMT(mode)
++    if file_type not in _ALLOWED_FILE_TYPES:
++        raise SecurityError(f"Special file entry forbidden in archive: {info.filename!r}")
++    if not info.is_dir() and file_type == stat.S_IFDIR:
++        raise SecurityError(f"Inconsistent directory mode for entry: {info.filename!r}")
++
++
++def _check_raw_member_name(name: str, is_dir: bool) -> None:
++    """Reject empty, NUL-containing, absolute, or drive-prefixed member names."""
++    if not name or "\x00" in name:
++        raise SecurityError(f"Invalid archive member name: {name!r}")
++    if name.startswith(("/", "\\")) or PureWindowsPath(name).drive:
++        raise SecurityError(f"Absolute or drive-prefixed archive entry forbidden: {name!r}")
++    if not is_dir and name.endswith("\\"):
++        raise SecurityError(f"Invalid trailing separator in archive file entry: {name!r}")
++
++
++def _normalize_member_parts(name: str, is_dir: bool) -> tuple[str, ...]:
++    """Validate member path syntax and return normalized relative path parts."""
++    _check_raw_member_name(name, is_dir)
++    parts = name.replace("\\", "/").split("/")
++    if ".." in parts:
++        raise SecurityError(f"Path traversal segment forbidden in archive: {name!r}")
++    rel = tuple(part for part in parts if part not in ("", "."))
++    if not is_dir and not rel:
++        raise SecurityError(f"Empty normalized archive file path: {name!r}")
++    return rel
++
++
++def _check_containment(target: Path, dest_root: Path, member_name: str) -> Path:
++    """Verify the resolved target stays strictly inside dest_root."""
++    resolved = target.resolve()
++    if not resolved.is_relative_to(dest_root) or resolved == dest_root:
++        raise SecurityError(f"Archive entry escapes destination directory: {member_name!r}")
++    if target.is_symlink():
++        raise SecurityError(f"Destination path is an existing symlink: {member_name!r}")
++    return resolved
++
++
++def _plan_extraction(
++    zf: zipfile.ZipFile,
++    dest_base: Path,
++    dest_root: Path,
++    max_files: int,
++    max_total_bytes: int,
++) -> list[tuple[zipfile.ZipInfo, Path, Path]]:
++    """Pre-validate all archive entries before creating or writing any file."""
++    plan: list[tuple[zipfile.ZipInfo, Path, Path]] = []
++    seen_targets: set[str] = set()
++    total_meta_bytes = 0
++    for info in zf.infolist():
++        _validate_member_mode(info)
++        rel = _normalize_member_parts(info.filename, info.is_dir())
++        if info.is_dir():
++            if rel:
++                _check_containment(dest_root.joinpath(*rel), dest_root, info.filename)
++            continue
++        if len(plan) + 1 > max_files:
++            raise SecurityError(f"Archive exceeds max_files limit ({max_files})")
++        if info.file_size < 0 or total_meta_bytes + info.file_size > max_total_bytes:
++            raise SecurityError(f"Archive exceeds max_total_bytes limit ({max_total_bytes})")
++        total_meta_bytes += info.file_size
++        resolved = _check_containment(dest_root.joinpath(*rel), dest_root, info.filename)
++        norm_key = os.path.normcase(str(resolved))
++        if norm_key in seen_targets:
++            raise SecurityError(f"Duplicate archive target path: {info.filename!r}")
++        seen_targets.add(norm_key)
++        plan.append((info, resolved, dest_base.joinpath(*rel)))
++    return plan
++
++
++def _stream_extract_member(
++    zf: zipfile.ZipFile,
++    info: zipfile.ZipInfo,
++    target: Path,
++    total_written: int,
++    max_total_bytes: int,
++) -> int:
++    """Stream-extract one archive member while enforcing the cumulative byte cap."""
++    target.parent.mkdir(parents=True, exist_ok=True)
++    if target.is_symlink():
++        raise SecurityError(f"Destination path is an existing symlink: {info.filename!r}")
++    with zf.open(info, "r") as src, target.open("wb") as dst:
++        while True:
++            chunk = src.read(_CHUNK_SIZE)
++            if not chunk:
++                break
++            total_written += len(chunk)
++            if total_written > max_total_bytes:
++                raise SecurityError(f"Archive exceeds max_total_bytes limit ({max_total_bytes})")
++            dst.write(chunk)
++    return total_written
++
++
++def _cleanup_paths(paths: list[Path]) -> None:
++    """Best-effort removal of partially extracted files after validation failure."""
++    for path in paths:
++        path.unlink(missing_ok=True)
+ 
+ 
+ def extract_weight_archive(
+@@ -13,17 +131,28 @@ def extract_weight_archive(
+     max_files: int = 64,
+     max_total_bytes: int = 8 * 1024 * 1024,
+ ) -> list[Path]:
+-    """Extract all files from a ZIP weight archive into dest_dir."""
+-    _ = (max_files, max_total_bytes)
+-    root = Path(dest_dir)
+-    root.mkdir(parents=True, exist_ok=True)
+-    extracted: list[Path] = []
+-    with zipfile.ZipFile(zip_path, "r") as zf:
+-        for info in zf.infolist():
+-            if info.is_dir():
+-                continue
+-            target = Path(os.path.join(str(root), info.filename))
+-            target.parent.mkdir(parents=True, exist_ok=True)
+-            target.write_bytes(zf.read(info.filename))
+-            extracted.append(target)
++    """Safely extract all regular files from a ZIP weight archive into dest_dir."""
++    file_limit = _validate_limit(max_files, "max_files")
++    byte_limit = _validate_limit(max_total_bytes, "max_total_bytes")
++    dest_base = Path(dest_dir)
++    dest_root = dest_base.resolve()
++    try:
++        with zipfile.ZipFile(zip_path, "r") as zf:
++            plan = _plan_extraction(zf, dest_base, dest_root, file_limit, byte_limit)
++            dest_root.mkdir(parents=True, exist_ok=True)
++            written_targets: list[Path] = []
++            extracted: list[Path] = []
++            total_written = 0
++            try:
++                for info, resolved_target, display_path in plan:
++                    written_targets.append(resolved_target)
++                    total_written = _stream_extract_member(
++                        zf, info, resolved_target, total_written, byte_limit
++                    )
++                    extracted.append(display_path)
++            except BaseException:
++                _cleanup_paths(written_targets)
++                raise
++    except (zipfile.BadZipFile, RuntimeError) as exc:
++        raise SecurityError(f"Unsafe or malformed weight archive: {exc}") from exc
+     return sorted(extracted)
+diff --git a/safetensorgraph/checkpoint.py b/safetensorgraph/checkpoint.py
+index cc41c0e..b3bf4d2 100644
+--- a/safetensorgraph/checkpoint.py
++++ b/safetensorgraph/checkpoint.py
+@@ -1,21 +1,214 @@
+-"""Baseline checkpoint serialization (vulnerable: relies on pickle)."""
++"""Safe STG1 pure-data binary checkpoint serialization."""
+ 
+ from __future__ import annotations
+ 
+-import pickle
++import json
++import struct
++from dataclasses import dataclass
++from typing import Any, NoReturn
+ 
+ import numpy as np
+ 
++from safetensorgraph.runtime import SecurityError
++
++_MAGIC = b"STG1"
++_HEADER_LEN_STRUCT = struct.Struct("<I")
++_HEADER_PREFIX_SIZE = len(_MAGIC) + _HEADER_LEN_STRUCT.size
++_MAX_HEADER_BYTES = 1_048_576
++_MAX_NDIM = 32
++_MAX_INT64 = (1 << 63) - 1
++
++_ALLOWED_DTYPES: dict[str, str] = {
++    "float32": "<f4",
++    "float64": "<f8",
++    "int32": "<i4",
++    "int64": "<i8",
++    "uint8": "|u1",
++}
++_ENTRY_KEYS = frozenset({"dtype", "shape", "offset", "nbytes"})
++
++
++@dataclass(frozen=True)
++class _TensorMeta:
++    """Validated manifest metadata for a single tensor slice."""
++
++    name: str
++    dtype_name: str
++    shape: tuple[int, ...]
++    offset: int
++    nbytes: int
++
++
++def _is_strict_int(value: object) -> bool:
++    """Return True only for non-boolean Python integers."""
++    return isinstance(value, int) and not isinstance(value, bool)
++
++
++def _reject_json_constant(token: str) -> NoReturn:
++    """Reject non-standard JSON numeric constants such as NaN or Infinity."""
++    raise SecurityError(f"Non-finite JSON constant in manifest: {token}")
++
++
++def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
++    """Build a dict from JSON pairs while rejecting duplicate keys."""
++    result: dict[str, Any] = {}
++    for key, value in pairs:
++        if key in result:
++            raise SecurityError(f"Duplicate key in checkpoint manifest: {key!r}")
++        result[key] = value
++    return result
++
++
++def _encode_tensor(name: object, value: object, offset: int) -> tuple[dict[str, Any], bytes]:
++    """Validate and serialize one tensor into manifest metadata and raw LE bytes."""
++    if not isinstance(name, str) or not name:
++        raise SecurityError("Tensor name must be a non-empty string")
++    arr = np.asarray(value)
++    dtype_name = arr.dtype.name
++    if dtype_name not in _ALLOWED_DTYPES:
++        raise SecurityError(f"Unsupported checkpoint dtype: {dtype_name!r}")
++    if arr.ndim > _MAX_NDIM:
++        raise SecurityError(f"Tensor rank exceeds {_MAX_NDIM}: {arr.ndim}")
++    le_dtype = np.dtype(_ALLOWED_DTYPES[dtype_name])
++    contig = np.ascontiguousarray(arr, dtype=le_dtype).reshape(arr.shape)
++    raw = contig.tobytes()
++    meta = {
++        "dtype": dtype_name,
++        "shape": [int(dim) for dim in contig.shape],
++        "offset": offset,
++        "nbytes": len(raw),
++    }
++    return meta, raw
++
++
++def _parse_header_manifest(raw: bytes) -> tuple[dict[str, Any], memoryview]:
++    """Validate STG1 prefix and decode the UTF-8 JSON manifest."""
++    if len(raw) < _HEADER_PREFIX_SIZE or raw[: len(_MAGIC)] != _MAGIC:
++        raise SecurityError("Invalid checkpoint magic header; expected STG1")
++    header_len = _HEADER_LEN_STRUCT.unpack_from(raw, len(_MAGIC))[0]
++    if header_len == 0 or header_len > _MAX_HEADER_BYTES:
++        raise SecurityError(f"Invalid checkpoint header length: {header_len}")
++    data_start = _HEADER_PREFIX_SIZE + header_len
++    if data_start > len(raw):
++        raise SecurityError("Truncated checkpoint header")
++    try:
++        header_text = raw[_HEADER_PREFIX_SIZE:data_start].decode("utf-8")
++        manifest = json.loads(
++            header_text,
++            object_pairs_hook=_no_duplicate_keys,
++            parse_constant=_reject_json_constant,
++        )
++    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
++        raise SecurityError(f"Malformed checkpoint manifest: {exc}") from exc
++    if not isinstance(manifest, dict):
++        raise SecurityError("Checkpoint manifest root must be a JSON object")
++    return manifest, memoryview(raw)[data_start:]
++
++
++def _parse_shape(raw_shape: object) -> tuple[int, ...]:
++    """Validate manifest shape as a bounded list of non-negative integers."""
++    if not isinstance(raw_shape, list) or len(raw_shape) > _MAX_NDIM:
++        raise SecurityError("Checkpoint tensor shape must be a bounded list of integers")
++    dims: list[int] = []
++    for dim in raw_shape:
++        if not _is_strict_int(dim) or dim < 0 or dim > _MAX_INT64:
++            raise SecurityError(f"Invalid tensor dimension: {dim!r}")
++        dims.append(dim)
++    return tuple(dims)
++
++
++def _compute_expected_nbytes(shape: tuple[int, ...], itemsize: int, payload_len: int) -> int:
++    """Compute exact byte count using arbitrary-precision ints with overflow guard."""
++    if 0 in shape:
++        return 0
++    elem_count = 1
++    for dim in shape:
++        elem_count *= dim
++        if elem_count * itemsize > payload_len:
++            raise SecurityError("Checkpoint tensor byte count overflows payload length")
++    return elem_count * itemsize
++
++
++def _parse_non_negative_field(value: object, label: str) -> int:
++    """Validate a manifest numeric field as a non-boolean non-negative int."""
++    if not _is_strict_int(value) or value < 0:
++        raise SecurityError(f"Invalid {label} in checkpoint manifest")
++    return value
++
++
++def _parse_entry(name: object, raw_entry: object, payload_len: int) -> _TensorMeta:
++    """Validate one manifest entry against dtype, shape, and payload bounds."""
++    if not isinstance(name, str) or not name:
++        raise SecurityError("Checkpoint tensor name must be a non-empty string")
++    if not isinstance(raw_entry, dict) or set(raw_entry.keys()) != _ENTRY_KEYS:
++        raise SecurityError(f"Malformed manifest entry for tensor {name!r}")
++    dtype_name = raw_entry["dtype"]
++    if not isinstance(dtype_name, str) or dtype_name not in _ALLOWED_DTYPES:
++        raise SecurityError(f"Disallowed checkpoint dtype: {dtype_name!r}")
++    shape = _parse_shape(raw_entry["shape"])
++    offset = _parse_non_negative_field(raw_entry["offset"], "offset")
++    nbytes = _parse_non_negative_field(raw_entry["nbytes"], "nbytes")
++    itemsize = np.dtype(_ALLOWED_DTYPES[dtype_name]).itemsize
++    expected_nbytes = _compute_expected_nbytes(shape, itemsize, payload_len)
++    if nbytes != expected_nbytes or offset + nbytes > payload_len:
++        raise SecurityError(f"Out-of-bounds or mismatched slice for tensor {name!r}")
++    return _TensorMeta(name=name, dtype_name=dtype_name, shape=shape, offset=offset, nbytes=nbytes)
++
++
++def _validate_spans(entries: list[_TensorMeta], payload_len: int) -> None:
++    """Ensure tensor slices tile the payload cleanly without overlaps or gaps."""
++    non_empty = sorted(
++        ((entry.offset, entry.offset + entry.nbytes) for entry in entries if entry.nbytes > 0),
++        key=lambda span: span[0],
++    )
++    cursor = 0
++    boundaries = {0, payload_len}
++    for start, end in non_empty:
++        if start != cursor:
++            raise SecurityError("Checkpoint tensor slices overlap or leave gaps")
++        cursor = end
++        boundaries.add(end)
++    if cursor != payload_len:
++        raise SecurityError("Checkpoint payload contains trailing unreferenced bytes")
++    for entry in entries:
++        if entry.nbytes == 0 and entry.offset not in boundaries:
++            raise SecurityError(f"Zero-length tensor {entry.name!r} overlaps another slice")
++
++
++def _decode_tensor(entry: _TensorMeta, payload: memoryview) -> np.ndarray:
++    """Decode one validated tensor slice into an owned contiguous NumPy array."""
++    raw_slice = payload[entry.offset : entry.offset + entry.nbytes]
++    le_dtype = np.dtype(_ALLOWED_DTYPES[entry.dtype_name])
++    arr = np.frombuffer(raw_slice, dtype=le_dtype).reshape(entry.shape)
++    return arr.astype(np.dtype(entry.dtype_name), copy=True)
++
+ 
+ def save_checkpoint(tensors: dict[str, np.ndarray]) -> bytes:
+-    """Serialize a mapping of named tensors to bytes."""
+-    payload = {name: np.asarray(arr) for name, arr in tensors.items()}
+-    return pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
++    """Serialize a mapping of named tensors to STG1 binary bytes."""
++    if not isinstance(tensors, dict):
++        raise SecurityError("Checkpoint input must be a dictionary of named tensors")
++    manifest: dict[str, dict[str, Any]] = {}
++    chunks: list[bytes] = []
++    offset = 0
++    for name, value in tensors.items():
++        meta, raw = _encode_tensor(name, value, offset)
++        manifest[name] = meta
++        chunks.append(raw)
++        offset += len(raw)
++    header_bytes = json.dumps(manifest, separators=(",", ":"), allow_nan=False).encode("utf-8")
++    if len(header_bytes) > _MAX_HEADER_BYTES:
++        raise SecurityError(f"Checkpoint manifest exceeds {_MAX_HEADER_BYTES} bytes")
++    prefix = _MAGIC + _HEADER_LEN_STRUCT.pack(len(header_bytes))
++    return prefix + header_bytes + b"".join(chunks)
+ 
+ 
+ def load_checkpoint(blob: bytes) -> dict[str, np.ndarray]:
+-    """Deserialize a mapping of named tensors from bytes."""
+-    loaded = pickle.loads(blob)
+-    if not isinstance(loaded, dict):
+-        raise TypeError("Checkpoint root must be a dictionary")
+-    return {str(k): np.asarray(v) for k, v in loaded.items()}
++    """Deserialize and validate a mapping of named tensors from STG1 bytes."""
++    if not isinstance(blob, (bytes, bytearray, memoryview)):
++        raise SecurityError("Checkpoint payload must be a bytes-like object")
++    raw = bytes(blob)
++    manifest, payload = _parse_header_manifest(raw)
++    payload_len = len(payload)
++    entries = [_parse_entry(name, entry, payload_len) for name, entry in manifest.items()]
++    _validate_spans(entries, payload_len)
++    return {entry.name: _decode_tensor(entry, payload) for entry in entries}
+diff --git a/safetensorgraph/config_loader.py b/safetensorgraph/config_loader.py
+index 660ef3f..921d9d3 100644
+--- a/safetensorgraph/config_loader.py
++++ b/safetensorgraph/config_loader.py
+@@ -1,29 +1,102 @@
+-"""Baseline YAML operator-graph config loader (vulnerable: uses unsafe yaml.Loader)."""
++"""Safe YAML operator-graph config loader with strict schema validation."""
+ 
+ from __future__ import annotations
+ 
++import math
++from typing import Any
++
+ import numpy as np
+ import yaml
+ 
+-from safetensorgraph.runtime import GraphOp, LinearOp, OperatorGraph, ReluOp, ScaleOp
++from safetensorgraph.runtime import (
++    GraphOp,
++    LinearOp,
++    OperatorGraph,
++    ReluOp,
++    ScaleOp,
++    SecurityError,
++)
++
++_FLOAT32_MAX = float(np.finfo(np.float32).max)
++
++
++def _to_finite_float32_scalar(value: object, label: str) -> float:
++    """Validate value as a non-boolean real number representable in finite float32."""
++    if not isinstance(value, (int, float)) or isinstance(value, bool):
++        raise SecurityError(f"{label} must contain numeric values only")
++    try:
++        num = float(value)
++    except OverflowError as exc:
++        raise SecurityError(f"{label} value overflows float32 range") from exc
++    if not math.isfinite(num) or abs(num) > _FLOAT32_MAX:
++        raise SecurityError(f"{label} must contain finite float32-range values")
++    return num
++
++
++def _parse_vector_1d(raw: object, label: str) -> np.ndarray:
++    """Parse a non-empty 1D list of finite numeric values into a float32 vector."""
++    if not isinstance(raw, list) or not raw:
++        raise SecurityError(f"{label} must be a non-empty 1D list")
++    values = [_to_finite_float32_scalar(item, label) for item in raw]
++    return np.asarray(values, dtype=np.float32)
++
++
++def _parse_matrix_2d(raw: object, label: str) -> np.ndarray:
++    """Parse a non-empty rectangular 2D list of finite numbers into a float32 matrix."""
++    if not isinstance(raw, list) or not raw:
++        raise SecurityError(f"{label} must be a non-empty 2D list")
++    rows = [_parse_vector_1d(row, label) for row in raw]
++    col_count = rows[0].shape[0]
++    if any(row.shape[0] != col_count for row in rows[1:]):
++        raise SecurityError(f"{label} rows must have uniform length")
++    return np.stack(rows, axis=0).astype(np.float32, copy=False)
++
++
++def _parse_linear_op(item: dict[str, Any]) -> LinearOp:
++    """Validate and construct a LinearOp from a YAML mapping."""
++    if "weight" not in item or "bias" not in item:
++        raise SecurityError("linear op requires 'weight' and 'bias' fields")
++    weight = _parse_matrix_2d(item["weight"], "weight")
++    bias = _parse_vector_1d(item["bias"], "bias")
++    if weight.shape[0] != bias.shape[0]:
++        raise SecurityError(
++            f"linear op bias length ({bias.shape[0]}) does not match weight rows ({weight.shape[0]})"
++        )
++    return LinearOp(weight=weight, bias=bias)
++
++
++def _parse_scale_op(item: dict[str, Any]) -> ScaleOp:
++    """Validate and construct a ScaleOp from a YAML mapping."""
++    if "factor" not in item:
++        raise SecurityError("scale op requires a 'factor' field")
++    return ScaleOp(factor=_to_finite_float32_scalar(item["factor"], "factor"))
++
++
++def _parse_op(item: object) -> GraphOp:
++    """Validate and dispatch a single operator mapping."""
++    if not isinstance(item, dict):
++        raise SecurityError("Each entry in 'ops' must be a mapping")
++    kind = item.get("op")
++    if kind == "linear":
++        return _parse_linear_op(item)
++    if kind == "relu":
++        return ReluOp()
++    if kind == "scale":
++        return _parse_scale_op(item)
++    raise SecurityError(f"Unknown operator: {kind!r}")
+ 
+ 
+ def load_graph_config(yaml_text: str) -> OperatorGraph:
+-    """Parse YAML operator-graph configuration into an OperatorGraph."""
+-    raw = yaml.load(yaml_text, Loader=yaml.Loader)
++    """Safely parse and validate a YAML operator-graph configuration."""
++    if not isinstance(yaml_text, str):
++        raise SecurityError("YAML configuration must be a string")
++    try:
++        raw = yaml.safe_load(yaml_text)
++    except yaml.YAMLError as exc:
++        raise SecurityError(f"Invalid or unsafe YAML configuration: {exc}") from exc
+     if not isinstance(raw, dict) or "ops" not in raw:
+-        raise ValueError("Config must define an 'ops' list")
+-    ops: list[GraphOp] = []
+-    for item in raw["ops"]:
+-        kind = item["op"]
+-        if kind == "linear":
+-            weight = np.asarray(item["weight"], dtype=np.float32)
+-            bias = np.asarray(item["bias"], dtype=np.float32)
+-            ops.append(LinearOp(weight=weight, bias=bias))
+-        elif kind == "relu":
+-            ops.append(ReluOp())
+-        elif kind == "scale":
+-            ops.append(ScaleOp(factor=float(item["factor"])))
+-        else:
+-            raise ValueError(f"Unknown operator: {kind}")
+-    return OperatorGraph(ops=tuple(ops))
++        raise SecurityError("Config must be a mapping defining an 'ops' list")
++    raw_ops = raw["ops"]
++    if not isinstance(raw_ops, list) or not raw_ops:
++        raise SecurityError("'ops' must be a non-empty list of operator mappings")
++    return OperatorGraph(ops=tuple(_parse_op(item) for item in raw_ops))
+diff --git a/safetensorgraph/tensor_view.py b/safetensorgraph/tensor_view.py
+index 66f9c6d..4eca355 100644
+--- a/safetensorgraph/tensor_view.py
++++ b/safetensorgraph/tensor_view.py
+@@ -1,9 +1,81 @@
+-"""Baseline strided tensor view builder (vulnerable: missing overflow & bounds checks)."""
++"""Overflow- and bounds-safe strided NumPy tensor view builder."""
+ 
+ from __future__ import annotations
+ 
+ import numpy as np
+ 
++from safetensorgraph.runtime import SecurityError
++
++_ALLOWED_DTYPES = frozenset({"float32", "float64", "int32", "int64", "uint8"})
++_MAX_NDIM = 32
++_MAX_INT64 = (1 << 63) - 1
++
++
++def _is_strict_int(value: object) -> bool:
++    """Return True only for non-boolean Python integers."""
++    return isinstance(value, int) and not isinstance(value, bool)
++
++
++def _validate_non_negative_int(value: object, label: str) -> int:
++    """Ensure value is a non-boolean, non-negative Python integer."""
++    if not _is_strict_int(value) or value < 0:
++        raise SecurityError(f"{label} must be a non-negative integer")
++    return value
++
++
++def _validate_int_sequence(seq: object, label: str) -> tuple[int, ...]:
++    """Validate shape or strides as a bounded tuple of non-negative ints."""
++    if not isinstance(seq, (tuple, list)) or len(seq) > _MAX_NDIM:
++        raise SecurityError(f"{label} must be a tuple of at most {_MAX_NDIM} integers")
++    validated: list[int] = []
++    for item in seq:
++        if not _is_strict_int(item) or item < 0 or item > _MAX_INT64:
++            raise SecurityError(f"{label} entries must be non-negative 64-bit integers")
++        validated.append(item)
++    return tuple(validated)
++
++
++def _validate_buffer_length(raw_bytes: object) -> int:
++    """Verify raw_bytes is a contiguous bytes-like buffer and return its byte length."""
++    if not isinstance(raw_bytes, (bytes, bytearray, memoryview)):
++        raise SecurityError("raw_bytes must be bytes, bytearray, or memoryview")
++    with memoryview(raw_bytes) as mv:
++        if not mv.c_contiguous:
++            raise SecurityError("raw_bytes memoryview must be C-contiguous")
++        return mv.nbytes
++
++
++def _checked_element_count(shape: tuple[int, ...], itemsize: int, max_bytes: int) -> int:
++    """Compute element count with arbitrary-precision ints while enforcing max_bytes."""
++    if 0 in shape:
++        return 0
++    elem_count = 1
++    for dim in shape:
++        elem_count *= dim
++        if elem_count * itemsize > max_bytes:
++            raise SecurityError("Tensor view byte size exceeds max_bytes limit")
++    if elem_count > _MAX_INT64:
++        raise SecurityError("Tensor view element count exceeds platform limit")
++    return elem_count
++
++
++def _validate_span(
++    shape: tuple[int, ...],
++    strides: tuple[int, ...],
++    byte_offset: int,
++    elem_count: int,
++    itemsize: int,
++    buf_len: int,
++) -> None:
++    """Verify the entire strided byte span lies within the source buffer."""
++    if elem_count == 0:
++        if byte_offset > buf_len:
++            raise SecurityError("byte_offset exceeds source buffer length")
++        return
++    span = sum((dim - 1) * stride for dim, stride in zip(shape, strides, strict=True))
++    if byte_offset + span + itemsize > buf_len:
++        raise SecurityError("Strided tensor view extends past source buffer bounds")
++
+ 
+ def build_tensor_view(
+     raw_bytes: bytes | bytearray | memoryview,
+@@ -13,8 +85,21 @@ def build_tensor_view(
+     byte_offset: int = 0,
+     max_bytes: int = 64 * 1024 * 1024,
+ ) -> np.ndarray:
+-    """Construct a strided NumPy tensor view over raw bytes."""
+-    _ = max_bytes
++    """Construct a validated, read-only strided NumPy tensor view over raw bytes."""
++    buf_len = _validate_buffer_length(raw_bytes)
++    if not isinstance(dtype_name, str) or dtype_name not in _ALLOWED_DTYPES:
++        raise SecurityError(f"Disallowed tensor view dtype: {dtype_name!r}")
++    offset = _validate_non_negative_int(byte_offset, "byte_offset")
++    limit = _validate_non_negative_int(max_bytes, "max_bytes")
++    shape_t = _validate_int_sequence(shape, "shape")
++    strides_t = _validate_int_sequence(strides, "strides")
++    if len(shape_t) != len(strides_t):
++        raise SecurityError("shape and strides must have identical lengths")
+     dtype = np.dtype(dtype_name)
+-    base = np.frombuffer(raw_bytes, dtype=np.uint8, offset=max(0, byte_offset))
+-    return np.ndarray(shape=shape, dtype=dtype, buffer=base, strides=strides)
++    elem_count = _checked_element_count(shape_t, dtype.itemsize, limit)
++    _validate_span(shape_t, strides_t, offset, elem_count, dtype.itemsize, buf_len)
++    byte_buf = memoryview(raw_bytes).cast("B")
++    base = np.frombuffer(byte_buf, dtype=np.uint8, offset=offset)
++    view = np.ndarray(shape=shape_t, dtype=dtype, buffer=base, strides=strides_t)
++    view.setflags(write=False)
++    return view
